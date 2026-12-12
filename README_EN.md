@@ -103,7 +103,7 @@ Unpublished manuscripts, double-blind review drafts, and lab technical reports *
 ### macOS / Linux (One-Click — No Docker, Auto-Handles Old System Python)
 If your Mac only ships with older Python 3.9, `start.sh` automatically fetches a standalone Python 3.11 via `uv` and launches both backend &amp; frontend:
 ```bash
-git clone https://github.com/Miya555orz/Bifolio.git
+git clone --depth 1 --single-branch --branch main https://github.com/Miya555orz/Bifolio.git
 cd Bifolio
 chmod +x start.sh start_mac.command
 ./start.sh
@@ -113,7 +113,7 @@ chmod +x start.sh start_mac.command
 ### Windows (One-Click)
 Requires Python `3.10+` and Node.js `20.19+` / `22.12+`:
 ```powershell
-git clone https://github.com/Miya555orz/Bifolio.git
+git clone --depth 1 --single-branch --branch main https://github.com/Miya555orz/Bifolio.git
 cd Bifolio
 .\start.bat
 ```
@@ -121,7 +121,7 @@ Opens **`http://127.0.0.1:5173/`** automatically.
 
 ### Docker Compose (Self-Hosting / Server)
 ```bash
-git clone https://github.com/Miya555orz/Bifolio.git
+git clone --depth 1 --single-branch --branch main https://github.com/Miya555orz/Bifolio.git
 cd Bifolio
 docker compose up -d --build
 ```
