@@ -103,7 +103,7 @@
 ### 方式一：macOS / Linux 一键快捷版（推荐，无需 Docker，自动处理旧版 Python）
 macOS 自带的 Python 3.9 版本过低？**不用手动装 Python，脚本会自动通过 `uv` 拉取独立 Python 3.11 并使用国内镜像加速安装依赖**：
 ```bash
-git clone https://github.com/Miya555orz/Bifolio.git
+git clone --depth 1 --single-branch --branch main https://github.com/Miya555orz/Bifolio.git
 cd Bifolio
 chmod +x start.sh start_mac.command
 ./start.sh
@@ -113,7 +113,7 @@ chmod +x start.sh start_mac.command
 ### 方式二：Windows 一键启动（最简单）
 需要 Python `3.10+` 与 Node.js `20.19+` / `22.12+`：
 ```powershell
-git clone https://github.com/Miya555orz/Bifolio.git
+git clone --depth 1 --single-branch --branch main https://github.com/Miya555orz/Bifolio.git
 cd Bifolio
 .\start.bat
 ```
@@ -121,7 +121,7 @@ cd Bifolio
 
 ### 方式三：Docker Compose 一键部署（服务器 / 自托管推荐）
 ```bash
-git clone https://github.com/Miya555orz/Bifolio.git
+git clone --depth 1 --single-branch --branch main https://github.com/Miya555orz/Bifolio.git
 cd Bifolio
 docker compose up -d --build
 ```
