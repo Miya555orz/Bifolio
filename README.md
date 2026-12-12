@@ -25,7 +25,7 @@
 
 <br />
 
-<img src="docs/assets/demo.gif" alt="Bifolio 功能演示动图：Obsidian 深色工作台、左右双语对照 PDF、AI 核心句与审稿人精讲、文件库与论文知识有向图、浅色模式" width="100%" />
+<img src="https://raw.githubusercontent.com/Miya555orz/Bifolio/media/docs/assets/demo.gif" alt="Bifolio 功能演示动图：Obsidian 深色工作台、左右双语对照 PDF、AI 核心句与审稿人精讲、文件库与论文知识有向图、浅色模式" width="100%" />
 
 <p><sub><b>Bifolio（对开双页）</b> · Obsidian 风格极简工作台 · 左右保排版双语 PDF · AI 核心句与审稿人精讲 · Vault 目录树与论文关系有向图 · 明暗双主题</sub></p>
 
@@ -93,6 +93,12 @@
 ---
 
 ## 🚀 30 秒启动
+
+> **💡 轻量化下载提示**：大体积演示视频和动图已移至独立的 [`media`](https://github.com/Miya555orz/Bifolio/tree/media) 分支。仅需运行代码时，推荐使用浅克隆单分支拉取（更快、更省空间）：
+> ```bash
+> git clone --depth 1 --single-branch --branch main https://github.com/Miya555orz/Bifolio.git
+> ```
+> 如需离线演示视频/动图，可按需再拉取 `media` 分支：`git fetch origin media && git checkout origin/media -- docs/`。
 
 ### 方式一：macOS / Linux 一键快捷版（推荐，无需 Docker，自动处理旧版 Python）
 macOS 自带的 Python 3.9 版本过低？**不用手动装 Python，脚本会自动通过 `uv` 拉取独立 Python 3.11 并使用国内镜像加速安装依赖**：

@@ -25,7 +25,7 @@
 
 <br />
 
-<img src="docs/assets/demo.gif" alt="Bifolio Interactive Demo: Obsidian-style dark workspace, layout-preserving side-by-side bilingual PDF, AI key ideas & reviewer walkthrough, Vault tree & directed paper graph, light mode" width="100%" />
+<img src="https://raw.githubusercontent.com/Miya555orz/Bifolio/media/docs/assets/demo.gif" alt="Bifolio Interactive Demo: Obsidian-style dark workspace, layout-preserving side-by-side bilingual PDF, AI key ideas & reviewer walkthrough, Vault tree & directed paper graph, light mode" width="100%" />
 
 <p><sub><b>Bifolio</b> · Obsidian-style workbench · Side-by-side bilingual PDF · AI key ideas &amp; Reviewer Walkthrough · Vault tree &amp; Directed Paper Graph · Dark &amp; Light themes</sub></p>
 
@@ -93,6 +93,12 @@ Unpublished manuscripts, double-blind review drafts, and lab technical reports *
 ---
 
 ## 🚀 30-Second Quick Start
+
+> **💡 Fast Lightweight Clone**: Large demo videos and GIFs are stored on the standalone [`media`](https://github.com/Miya555orz/Bifolio/tree/media) branch. For the fastest code-only download, use a shallow single-branch clone:
+> ```bash
+> git clone --depth 1 --single-branch --branch main https://github.com/Miya555orz/Bifolio.git
+> ```
+> To fetch the offline demo video/GIF on demand: `git fetch origin media && git checkout origin/media -- docs/`.
 
 ### macOS / Linux (One-Click — No Docker, Auto-Handles Old System Python)
 If your Mac only ships with older Python 3.9, `start.sh` automatically fetches a standalone Python 3.11 via `uv` and launches both backend &amp; frontend:
