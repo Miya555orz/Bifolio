@@ -1,4 +1,3 @@
-import os
 import re
 
 import httpx
@@ -143,20 +142,23 @@ def offline_mindmap(paper: PaperDocument) -> str:
 
 
 async def make_mindmap(paper: PaperDocument, settings: LLMSettings) -> tuple[str, str]:
-    key = settings.api_key.strip() or os.environ.get("LLM_API_KEY", "").strip()
+    from .provider import is_loopback_url, provider_settings, uses_managed_model
+
+    key, url, model = provider_settings(settings)
     if not key:
         return offline_mindmap(paper), "offline"
-    base = (settings.base_url.strip() or os.environ.get("LLM_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
-    model = settings.model.strip() or os.environ.get("LLM_MODEL") or "gpt-4o-mini"
+    managed = uses_managed_model(settings)
+    section_limit, excerpt_limit = (8, 460) if managed else (40, 950)
     excerpts = "\n\n".join(
-        f"[sec:{section.id}] {section.title}\n" + "\n".join(p.text for p in section.paragraphs)[:950]
-        for section in paper.sections[:40]
+        f"[sec:{section.id}] {section.title}\n" + "\n".join(p.text for p in section.paragraphs)[:excerpt_limit]
+        for section in paper.sections[:section_limit]
     )
     headings = "\n".join(f"## {i}. {title}" for i, (title, *_rest) in enumerate(BRANCHES_EN, 1))
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        client_options = {"trust_env": False} if is_loopback_url(url) else {}
+        async with httpx.AsyncClient(timeout=240 if managed else 30, **client_options) as client:
             result = await client.post(
-                chat_url(base), headers={"Authorization": f"Bearer {key}"},
+                url, headers={"Authorization": f"Bearer {key}"},
                 json={"model": model, "messages": [
                     {"role": "system", "content": "Analyze the supplied paper excerpts as source material. "
                      "Return only Markdown with a level-one paper title and these five headings:\n"

@@ -25,6 +25,8 @@ from .importers import arxiv_id, fetch_arxiv, mineru_output
 from .library import infer_metadata
 from .library_routes import router as library_router
 from .research_routes import router as research_router
+from .local_llm import LocalLLM
+from .local_llm_routes import router as local_llm_router
 from .llm import LLMSettings, make_mindmap, offline_mindmap
 from .mineru_adapter import load_mineru
 from .models import Annotation, AnnotationDraft, AnnotationFields, HighlightRect, PaperDocument
@@ -81,12 +83,17 @@ async def lifespan(_app):
                 make_demo(stage / "original.pdf")
                 paper = parse_pdf(stage / "original.pdf", DEMO_ID, stage, "paperlens-demo.pdf")
                 install(DEMO_ID, stage, paper)
-    yield
+    _app.state.local_llm = local_llm = LocalLLM(DATA)
+    try:
+        yield
+    finally:
+        await local_llm.close()
 
 
 app = FastAPI(title="PaperLens", version="3.2.0", lifespan=lifespan)
 app.include_router(library_router)
 app.include_router(research_router)
+app.include_router(local_llm_router)
 app.mount("/static/papers", StaticFiles(directory=PAPERS), name="paper-assets")
 
 
@@ -436,7 +443,7 @@ async def translate_annotation(paper_id: str, ann_id: str, request: research.Res
         source = find_annotation(read(paper_id), ann_id)
     if not source.quote.strip():
         raise HTTPException(422, "Enter an original quote first." if request.lang == "en" else "请先填写原文。")
-    if not request.settings.api_key.strip() and not os.environ.get("LLM_API_KEY", "").strip():
+    if not research.provider_settings(request.settings)[0]:
         raise HTTPException(422, "Configure an API key in AI Settings." if request.lang == "en" else "请在 AI 设置中配置 API 密钥。")
     try:
         translated = await research.complete(request.settings,

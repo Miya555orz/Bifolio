@@ -9,6 +9,16 @@ type SummaryResult = PaperSummary & ProviderIssue & { available: boolean }
 type WalkthroughResult = ProviderIssue & { walkthrough: string; source: 'llm' | 'offline'; available: boolean }
 type MapResult = ProviderIssue & { translations: Record<string, string>; complete: boolean }
 
+function isLoopbackProvider(baseUrl: string) {
+  try {
+    const url = new URL(baseUrl.trim())
+    return ['http:', 'https:'].includes(url.protocol) &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  } catch {
+    return false
+  }
+}
+
 export function useReadingAi(paper: Paper | null, settings: LLMSettings, setPaper: Dispatch<SetStateAction<Paper | null>>) {
   const [serverKey, setServerKey] = useState(false)
   const [checked, setChecked] = useState(false)
@@ -17,7 +27,7 @@ export function useReadingAi(paper: Paper | null, settings: LLMSettings, setPape
   const summaries = useRef(new Set<string>())
   const walkthroughs = useRef(new Set<string>())
   const maps = useRef(new Map<string, string>())
-  const available = !staticDemo && (!!settings.api_key.trim() || serverKey)
+  const available = !staticDemo && (!!settings.api_key.trim() || isLoopbackProvider(settings.base_url) || serverKey)
 
   useEffect(() => {
     if (staticDemo) return

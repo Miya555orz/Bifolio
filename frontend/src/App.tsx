@@ -24,6 +24,7 @@ import { usePdfTranslate } from './usePdfTranslate'
 import { summaryMarkdown } from './SummaryCard'
 import type { Destination, Evidence, ProviderIssue, ReadingMode, Selection, TextResult, Translation } from './research'
 import { api, ApiError, jsonPost, staticDemo } from './types'
+import { LocalAiSettings } from './LocalAiSettings'
 import type { Anchor, Annotation, AnnotationDraft, HighlightRect, IdeaHighlight, LLMSettings, Paper, PaperItem } from './types'
 
 const icons = { figure: Image, table: Table2, equation: Sigma }
@@ -449,8 +450,8 @@ export default function App() {
   }
   openSettingsRef.current = openSettings
 
-  function persistSettings() {
-    const next = { base_url: draftSettings.base_url.trim(), api_key: draftSettings.api_key.trim(), model: draftSettings.model.trim() }
+  function persistSettings(selected: LLMSettings = draftSettings) {
+    const next = { base_url: selected.base_url.trim(), api_key: selected.api_key.trim(), model: selected.model.trim() }
     localStorage.setItem('paperlens.llm', JSON.stringify(next))
     attemptedTranslation.current.clear()
     readingAi.resetAttempts()
@@ -1056,10 +1057,11 @@ export default function App() {
           <button type="button" className="button" disabled={testingSettings} onClick={() => void testConnection()}>
             {testingSettings ? copy.researchWorking : copy.testConnection}
           </button>
-          <button type="button" className="button primary" disabled={testingSettings} onClick={persistSettings}>{copy.saveSettings}</button>
+          <button type="button" className="button primary" disabled={testingSettings} onClick={() => persistSettings()}>{copy.saveSettings}</button>
           <button type="submit" className="button" disabled={!!busy || !paper}><Sparkles size={15} />{busy || copy.generateMapBtn}</button>
         </div>
       </form>
+      {!staticDemo && <LocalAiSettings copy={copy} disabled={testingSettings} onUse={persistSettings} />}
       <div className="settings-form precision-settings">
         <h3>{copy.precisionTitle}</h3>
         <p>{copy.precisionDesc}</p>

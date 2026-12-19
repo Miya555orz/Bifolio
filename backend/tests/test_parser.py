@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 
 import httpx
 import pymupdf as fitz
@@ -1105,3 +1106,234 @@ def test_reviewer_walkthrough_generation_and_cache(tmp_path, monkeypatch):
         assert res2["walkthrough"] == data["walkthrough"] and len(captured_prompts) == 1
         stored = client.get("/api/papers/paperlens-demo").json()
         assert stored["ai_summary"]["reviewer_walkthrough"] == data["walkthrough"]
+
+
+def test_pdf_translation_normalizes_compatibility_ideographs_and_private_glyphs():
+    from backend.parser import extract_blocks
+    from backend.pdf_translate import extract_page_blocks, render_translated_page_pdf
+
+    # Supply a synthetic ToUnicode map so extraction exposes the artifacts on
+    # every OS, without relying on which subset fonts happen to be installed.
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((50, 85), "XY are glyphs inside this document.", fontsize=14)
+        cmap = doc.get_new_xref()
+        doc.update_object(cmap, "<<>>")
+        doc.update_stream(cmap, b"""begincmap
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+2 beginbfchar
+<58> <F918>
+<59> <E321>
+endbfchar
+endcmap""")
+        doc.xref_set_key(page.get_fonts()[0][0], "ToUnicode", f"{cmap} 0 R")
+        assert "\uf918\ue321" in page.get_text()
+        assert extract_blocks(page)[0].text == "落 are glyphs inside this document."
+        blocks = extract_page_blocks(page)
+        assert blocks[0].text == "落 are glyphs inside this document."
+        original = doc.tobytes()
+
+    translated = render_translated_page_pdf(
+        original, 1, blocks, {blocks[0].id: "\uf918\ue321入模型并检查文本。"}, "zh",
+    )
+    with fitz.open(stream=translated, filetype="pdf") as doc:
+        text = doc[0].get_text()
+        assert "落入模型并检查文本" in text
+        assert not re.search(r"[\uf900-\ufaff\ue000-\uf8ff]", text)
+        assert "are glyphs" not in text
+
+
+def test_local_llm_provider_without_key_and_status(tmp_path, monkeypatch):
+    from backend import main, provider
+    from backend.llm import LLMSettings
+    from backend import local_llm
+
+    monkeypatch.setattr(main, "DATA", tmp_path)
+    monkeypatch.setattr(main, "PAPERS", tmp_path / "papers")
+    monkeypatch.setattr(local_llm.shutil, "which", lambda _: None)
+    main.PAPERS.mkdir()
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    (model_dir / "local.gguf").touch()
+    (model_dir / "partial.gguf.part").touch()
+    assert (provider.provider_settings(LLMSettings(base_url="http://localhost:8089/v1"))[:2]
+            == ("local-no-key", "http://localhost:8089/v1/chat/completions"))
+    assert provider.provider_settings(LLMSettings(base_url="http://localhost.example/v1"))[0] == ""
+    assert provider.provider_settings(LLMSettings(base_url="http://localhost@remote.example/v1"))[0] == ""
+    monkeypatch.setenv("LLM_API_KEY", "cloud-secret")
+    assert provider.provider_settings(LLMSettings(base_url="http://127.0.0.1:8089/v1"))[0] == "local-no-key"
+
+    requests = []
+
+    def reply(request):
+        requests.append(request)
+        payload = json.loads(request.content)
+        content = "OK"
+        if "response_format" in payload:
+            required = payload["response_format"]["schema"]["required"]
+            if "tldr" in required:
+                result = {"tldr": "The paper proposes a method.", "background": "已有方法依赖人工标注。",
+                          "method_points": ["提取图像特征。", "对齐相邻帧。"], "results": "实验比较了两种方法。"}
+            else:
+                result = {"problem": "如何估计场景几何？", "prior_work": "已有方法依赖人工标注。",
+                          "intuition": "用相机运动提供监督。", "method": "编码图像后，对齐相邻帧的对应特征。"}
+            assert set(required) == set(result)
+            content = json.dumps(result, ensure_ascii=False)
+        elif payload["messages"][-1]["content"] == "The paper proposes a method.":
+            content = "论文提出了一种方法。"
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    async_client = httpx.AsyncClient
+
+    def create_client(*args, **kwargs):
+        assert kwargs["trust_env"] is False
+        return async_client(*args, **kwargs, transport=httpx.MockTransport(reply))
+
+    monkeypatch.setattr(provider.httpx, "AsyncClient", create_client)
+    with TestClient(main.app) as client:
+        assert client.get("/api/local-llm/status").json() == {
+            "binary_available": False, "models": ["local.gguf"], "state": "stopped",
+            "active_model": None, "model_id": None, "port": None, "pid": None, "error": None,
+        }
+        assert client.post("/api/local-llm/download", headers={"Origin": "https://other.example"}).status_code == 403
+        assert client.post("/api/local-llm/stop", headers={"Origin": "http://testserver"}).status_code == 200
+        assert client.post("/api/local-llm/start", json={"model": "../local.gguf"}).status_code == 422
+        assert client.post("/api/local-llm/start", json={"model": "local.gguf"}).status_code == 503
+        response = client.post("/api/papers/llm/test", json={"base_url": "http://127.0.0.1:8089/v1"})
+        assert response.json()["ok"]
+        assert requests[-1].headers["Authorization"] == "Bearer local-no-key"
+        summary = client.post("/api/papers/paperlens-demo/summary", json={"settings": {
+            "base_url": "http://127.0.0.1:8089/v1", "model": "bifolio/local.gguf",
+        }}).json()
+        assert summary["source"] == "llm" and summary["tldr"] == "论文提出了一种方法。"
+        walkthrough = client.post("/api/papers/paperlens-demo/walkthrough", json={"settings": {
+            "base_url": "http://127.0.0.1:8089/v1", "model": "bifolio/local.gguf",
+        }}).json()
+        assert walkthrough["source"] == "llm"
+        assert "## 4. Method\n\n编码图像后，对齐相邻帧的对应特征。" in walkthrough["walkthrough"]
+        assert client.get("/api/local-llm/download/status").json()["state"] == "idle"
+
+
+def test_two_column_inline_math_prose_stays_in_its_column():
+    from backend.pdf_translate import _safe_box_for_block, extract_page_blocks
+
+    with fitz.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((75, 65), "A Wide Heading Across Both Research Columns", fontsize=21)
+        page.insert_text((55, 145), "The left column provides the main study context.", fontsize=10)
+        page.insert_text((320, 145), "The right column provides the comparison details.", fontsize=10)
+        page.insert_text((55, 175), "Use $x > 0$.", fontsize=10)
+        page.insert_text((320, 175), "The model assumes x = softmax(z) before scoring.", fontsize=10)
+        page.insert_text((55, 230), "$x = softmax(z)$", fontsize=10)
+        # Use a built-in CJK font for the Unicode inequality regardless of OS fonts.
+        page.insert_text((320, 230), "Use x ≤ y.", fontname="china-s", fontsize=10)
+        blocks = extract_page_blocks(page)
+        heading = next(block for block in blocks if block.text.startswith("A Wide Heading"))
+        left = next(block for block in blocks if block.text.startswith("Use $"))
+        right = next(block for block in blocks if block.text.startswith("The model"))
+        assert left.column_edge == right.column_edge == 300
+        assert _safe_box_for_block(left, blocks, page.rect).x1 <= 300
+        assert _safe_box_for_block(right, blocks, page.rect).x0 >= 300
+        assert _safe_box_for_block(heading, blocks, page.rect).x1 > 300
+        assert any(re.fullmatch(r"Use x\s*≤\s*y\.", block.text) for block in blocks)
+        assert all(block.text != "$x = softmax(z)$" for block in blocks)
+
+
+def test_local_llm_gpu_fallback_stop_and_lifespan_cleanup(tmp_path, monkeypatch):
+    from backend import local_llm, main
+
+    monkeypatch.setattr(main, "DATA", tmp_path)
+    monkeypatch.setattr(main, "PAPERS", tmp_path / "papers")
+    main.PAPERS.mkdir()
+    model = tmp_path / "models" / "test.gguf"
+    model.parent.mkdir()
+    model.touch()
+    monkeypatch.setattr(local_llm.LocalLLM, "binary", lambda _: tmp_path / "llama-server")
+    processes = []
+
+    class Process:
+        def __init__(self, args, **kwargs):
+            self.layers = args[args.index("-ngl") + 1]
+            self.pid = 1000 + len(processes)
+            self.returncode = 1 if self.layers == "99" else None
+            assert args[args.index("--host") + 1] == "127.0.0.1"
+            assert args[args.index("-c") + 1] == "4096"
+            processes.append(self)
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+
+        def send_signal(self, signal):
+            self.terminate()
+
+        def wait(self, timeout=None):
+            assert self.returncode is not None
+            return self.returncode
+
+    async def wait_for_health(server):
+        assert server.status()["state"] == "starting"
+        return server.process.returncode is None
+
+    monkeypatch.setattr(local_llm.subprocess, "Popen", Process)
+    monkeypatch.setattr(local_llm.LocalLLM, "_wait_for_health", wait_for_health)
+
+    with TestClient(main.app) as client:
+        route = "/api/local-llm"
+        data = {"model": model.name}
+        running = client.post(route + "/start", json=data).json()
+        assert [process.layers for process in processes] == ["99", "0"]
+        assert running["state"] == "running" and running["port"]
+        assert running["active_model"] == model.name and running["pid"] == processes[-1].pid
+        assert client.post(route + "/start", json=data).json() == running
+        assert client.post(route + "/stop").json()["pid"] is None
+        assert processes[-1].returncode == 0
+        assert client.post(route + "/start", json=data).json()["state"] == "running"
+    assert processes[-1].returncode == 0
+
+
+def test_local_llm_download_retries_and_publishes_only_verified_files(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from backend import local_llm, main
+
+    monkeypatch.setattr(main, "DATA", tmp_path)
+    monkeypatch.setattr(main, "PAPERS", tmp_path / "papers")
+    main.PAPERS.mkdir()
+    expected = b"GGUF mock model"
+    monkeypatch.setattr(local_llm, "STARTER_SIZE", len(expected))
+    monkeypatch.setattr(local_llm, "STARTER_SHA256", sha256(expected).hexdigest())
+    payloads = iter([b"GGUF corrupt me", expected])
+    model = tmp_path / "models" / local_llm.STARTER_MODEL
+    async_client = httpx.AsyncClient
+
+    def response(request):
+        assert request.url == httpx.URL(local_llm.STARTER_URL)
+        assert not model.exists()
+        return httpx.Response(200, content=next(payloads))
+
+    monkeypatch.setattr(local_llm.httpx, "AsyncClient", lambda **kwargs: async_client(
+        **kwargs, transport=httpx.MockTransport(response),
+    ))
+
+    async def finish_download():
+        await main.app.state.local_llm.download_task
+
+    with TestClient(main.app) as client:
+        route = "/api/local-llm"
+        assert client.post(route + "/download").status_code == 202
+        client.portal.call(finish_download)
+        assert client.get(route + "/download/status").json()["state"] == "error"
+        assert not list(model.parent.iterdir())
+        assert client.post(route + "/download").json()["state"] == "downloading"
+        client.portal.call(finish_download)
+        state = client.get(route + "/download/status").json()
+        assert state["state"] == "complete" and state["downloaded_bytes"] == len(expected)
+        assert model.read_bytes() == expected
+        assert client.get(route + "/status").json()["models"] == [model.name]
+        assert client.post(route + "/download").json()["state"] == "complete"

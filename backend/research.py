@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from .layout import COVER_LABEL
 from .llm import LLMSettings
 from .models import Digest, Evidence, HighlightRect, IdeaHighlight, PaperDocument, PaperSummary
-from .provider import ProviderError, complete, provider_settings
+from .provider import ProviderError, complete, provider_settings, uses_managed_model
 
 Language = Literal["zh", "en"]
 
@@ -44,6 +44,7 @@ class Question(ResearchRequest):
 
 
 STOP = set("a an the and or to of in on is are was were what how why which does do did for from this that it with".split())
+CHINESE_TEXT = re.compile(r"[\u3400-\u9fff]")
 TERMS = re.compile(r"[\u3400-\u9fff]+|[a-z0-9]+")
 DIGEST_PATTERNS = {
     "tldr": r"abstract|introduction|摘要|概述|引言",
@@ -179,7 +180,7 @@ REVIEWER_WALKTHROUGH_PROMPT = """请以审稿人的视角给我讲解这篇 Pape
 请直接输出结构清晰的中文 Markdown 精讲正文（使用 `## 1. Research Problem`、`## 2. Prior Work`、`## 3. Core Intuition`、`## 4. Method` 作为主标题），不要包裹在 JSON 或外层代码块中。"""
 
 
-def _paper_excerpts(paper: PaperDocument, budget: int = 14000) -> list[dict[str, Any]]:
+def _paper_excerpts(paper: PaperDocument, budget: int = 14000, section_limit: int | None = None) -> list[dict[str, Any]]:
     abstract = re.compile(r"^(abstract|摘要)(?:[:：.])?$", re.I)
     sections = sorted(paper.sections, key=lambda section: not bool(abstract.match(section.title.strip())))
     excerpts = []
@@ -190,6 +191,8 @@ def _paper_excerpts(paper: PaperDocument, budget: int = 14000) -> list[dict[str,
         if re.search(r"^(references|acknowledg|参考文献|致谢)", section.title, re.I):
             continue
         limit = 2600 if abstract.match(section.title.strip()) else 1400
+        if section_limit is not None:
+            limit = min(limit, section_limit)
         excerpt = "\n".join(p.text.strip() for p in section.paragraphs if p.text.strip())[:min(limit, remaining)]
         if excerpt:
             excerpts.append({"section": section.title[:200], "page": section.page, "excerpt": excerpt})
@@ -197,9 +200,22 @@ def _paper_excerpts(paper: PaperDocument, budget: int = 14000) -> list[dict[str,
     return excerpts
 
 
+async def _translate_if_needed(settings: LLMSettings, value: str) -> str:
+    if CHINESE_TEXT.search(value):
+        return value
+    return await complete(
+        settings,
+        "Translate the supplied text into fluent academic Simplified Chinese. Preserve formulas and "
+        "technical notation. Return only the translation.",
+        value,
+        max_tokens=400,
+    )
+
+
 async def generate_summary(paper: PaperDocument, settings: LLMSettings) -> tuple[PaperSummary, list[Any]]:
-    excerpts = _paper_excerpts(paper, budget=14000)
-    answer = parse_json(await complete(settings,
+    managed = uses_managed_model(settings)
+    excerpts = _paper_excerpts(paper, budget=3200, section_limit=600) if managed else _paper_excerpts(paper)
+    instructions = (
         "Write a concise, high-information-density executive reading guide in clear academic Simplified Chinese from a top-venue reviewer's perspective, using only the paper excerpts. "
         "Write naturally like a senior researcher (Andrej Karpathy / Kaiming He style): concrete claims, fluent prose, no empty filler, no overuse of dashes or '不是……而是……' clichés, and strictly distinguish explicit paper claims from inferences. "
         "Return exactly one JSON object with tldr (1–2 sentences on the contribution and problem solved), "
@@ -210,14 +226,58 @@ async def generate_summary(paper: PaperDocument, settings: LLMSettings) -> tuple
         "contributions and findings. For each idea_quotes item, set translation to a fluent academic Simplified Chinese "
         "translation of quote (leave empty if quote is already Simplified Chinese), and set reason to a concise 1-sentence "
         "Simplified Chinese explanation of why this sentence was highlighted as a core idea. "
-        "Do not invent findings, metrics, or evidence. When the source does not report them, say so briefly in Chinese.",
-        json.dumps({"title": paper.title, "excerpts": excerpts}, ensure_ascii=False)))
+        "Do not invent findings, metrics, or evidence. When the source does not report them, say so briefly in Chinese."
+    )
+    options = {}
+    if managed:
+        instructions = (
+            "请先理解论文摘录，再用简体中文写导读。tldr 用一句话概括研究问题和论文贡献，"
+            "以“论文提出”开头。background 用一句话解释已有方法的局限。method_points 用两到三条中文短句介绍方法。"
+            "results 用一句话概括实验结果。如果摘录缺少具体数据，请直接说明。英文术语可保留。"
+            "idea_quotes 可收录最多两条能定位到页码的原文引句，并附上中文译文和入选理由。没有合适引用时可省略。"
+        )
+        short_text = {"type": "string", "minLength": 1, "maxLength": 140}
+        options = {
+            "max_tokens": 950,
+            "response_schema": {
+                "type": "object",
+                "properties": {
+                    "tldr": short_text, "background": short_text,
+                    "method_points": {"type": "array", "minItems": 2, "maxItems": 3, "items": short_text},
+                    "results": short_text,
+                    "idea_quotes": {"type": "array", "maxItems": 2, "items": {
+                        "type": "object",
+                        "properties": {
+                            "quote": {"type": "string", "maxLength": 240}, "page": {"type": "integer"},
+                            "translation": {"type": "string", "maxLength": 160},
+                            "reason": {"type": "string", "maxLength": 100},
+                        },
+                        "required": ["quote", "page", "translation", "reason"],
+                        "additionalProperties": False,
+                    }},
+                },
+                "required": ["tldr", "background", "method_points", "results"],
+                "additionalProperties": False,
+            },
+        }
+    answer = parse_json(await complete(
+        settings, instructions, json.dumps({"title": paper.title, "excerpts": excerpts}, ensure_ascii=False), **options,
+    ))
     if not isinstance(answer, dict):
         raise ProviderError("invalid_response", "The provider did not return a structured Chinese summary.")
     tldr, background, methods, results = (answer.get(key) for key in ("tldr", "background", "method_points", "results"))
-    has_chinese = lambda value: isinstance(value, str) and bool(re.search(r"[\u3400-\u9fff]", value))
-    if (not all(map(has_chinese, (tldr, background, results)))
-            or not isinstance(methods, list) or len(methods) < 2 or not all(map(has_chinese, methods))):
+    if (not isinstance(methods, list) or len(methods) < 2
+            or not all(isinstance(value, str) and value.strip() for value in (tldr, background, results, *methods))):
+        raise ProviderError("invalid_response", "The provider did not return a structured Chinese summary.")
+
+    if managed:
+        # Small models can produce valid JSON and still copy English excerpts.
+        # Translate those fields while preserving the original-language quotes.
+        tldr = await _translate_if_needed(settings, tldr)
+        background = await _translate_if_needed(settings, background)
+        results = await _translate_if_needed(settings, results)
+        methods = [await _translate_if_needed(settings, value) for value in methods]
+    if not all(CHINESE_TEXT.search(value) for value in (tldr, background, results, *methods)):
         raise ProviderError("invalid_response", "The provider did not return a structured Chinese summary.")
     summary = PaperSummary(tldr=tldr.strip()[:420], background=background.strip()[:420],
                         method_points=[item.strip()[:220] for item in methods if item.strip()][:4],
@@ -241,22 +301,54 @@ def offline_reviewer_walkthrough(paper: PaperDocument) -> str:
 
 
 async def generate_reviewer_walkthrough(paper: PaperDocument, settings: LLMSettings) -> str:
-    excerpts = _paper_excerpts(paper, budget=22000)
+    managed = uses_managed_model(settings)
+    excerpts = _paper_excerpts(paper, budget=2400, section_limit=450) if managed else _paper_excerpts(paper, budget=22000)
+    anchor_count, anchor_chars = (4, 100) if managed else (18, 240)
     anchors = [
         {"label": anchor.label, "type": anchor.type, "page": anchor.page,
-         "caption": anchor.caption[:240], "latex": (anchor.latex or "")[:240]}
-        for anchor in list(paper.anchors.values())[:18]
+         "caption": anchor.caption[:anchor_chars], "latex": (anchor.latex or "")[:anchor_chars]}
+        for anchor in list(paper.anchors.values())[:anchor_count]
     ]
-    payload = {"title": paper.title, "anchors": anchors, "excerpts": excerpts}
-    text = await complete(
-        settings,
-        REVIEWER_WALKTHROUGH_PROMPT,
-        json.dumps(payload, ensure_ascii=False),
-        max_tokens=4096,
-        timeout=120,
-    )
+    source = json.dumps({"title": paper.title, "anchors": anchors, "excerpts": excerpts}, ensure_ascii=False)
+    if managed:
+        sections = (
+            ("problem", "1. Research Problem"),
+            ("prior_work", "2. Prior Work"),
+            ("intuition", "3. Core Intuition"),
+            ("method", "4. Method"),
+        )
+        properties = {key: {"type": "string", "minLength": 1, "maxLength": 360} for key, _ in sections}
+        answer = parse_json(await complete(
+            settings,
+            "只依据论文摘录和图表索引，用简体中文写一篇审稿人精讲。problem 说明研究问题及其意义，"
+            "prior_work 概括已有方法及其局限，intuition 解释论文方法的核心思路，method 结合一个与原文相符的例子，"
+            "按输入、处理、输出讲解方法。每项写两三句。引用公式时用 LaTeX 并解释符号。"
+            "请勿补写原文未报告的数据或结论。需要示意图时，可在 diagram 字段给出简洁完整的 SVG。",
+            source,
+            max_tokens=1500,
+            response_schema={
+                "type": "object",
+                "properties": {**properties, "diagram": {"type": "string", "maxLength": 600}},
+                "required": list(properties),
+                "additionalProperties": False,
+            },
+        ))
+        if not isinstance(answer, dict) or any(
+            not isinstance(answer.get(key), str) or not answer[key].strip() for key, _ in sections
+        ):
+            raise ProviderError("invalid_response", "The provider did not return a valid reviewer walkthrough.")
+        paragraphs = [
+            f"## {heading}\n\n{await _translate_if_needed(settings, answer[key].strip())}"
+            for key, heading in sections
+        ]
+        diagram = answer.get("diagram", "")
+        if isinstance(diagram, str) and diagram.startswith("<svg") and diagram.endswith("</svg>"):
+            paragraphs.append(f"```svg\n{diagram}\n```")
+        text = "\n\n".join(paragraphs)
+    else:
+        text = await complete(settings, REVIEWER_WALKTHROUGH_PROMPT, source, max_tokens=4096, timeout=120)
     cleaned = text.strip()
-    if len(cleaned) < 80 or not re.search(r"[\u3400-\u9fff]", cleaned):
+    if len(cleaned) < 80 or not CHINESE_TEXT.search(cleaned):
         raise ProviderError("invalid_response", "The provider did not return a valid reviewer walkthrough.")
     return cleaned[:24000]
 
@@ -347,8 +439,9 @@ def mindmap_labels(markdown: str) -> list[str]:
 async def translate_mindmap(paper: PaperDocument, settings: LLMSettings, existing: dict[str, str]):
     labels = [label for label in mindmap_labels(paper.mindmap_markdown) if label not in existing]
     translated = dict(existing)
-    for offset in range(0, len(labels), 36):
-        batch = {f"n{index}": label for index, label in enumerate(labels[offset:offset + 36], offset + 1)}
+    batch_size = 12 if uses_managed_model(settings) else 36
+    for offset in range(0, len(labels), batch_size):
+        batch = {f"n{index}": label for index, label in enumerate(labels[offset:offset + batch_size], offset + 1)}
         try:
             response = parse_json(await complete(settings,
                 "Translate these academic paper mindmap labels into short, natural Simplified Chinese. "
@@ -370,14 +463,15 @@ async def translate_mindmap(paper: PaperDocument, settings: LLMSettings, existin
 
 async def translate_section(section, target: Language, settings: LLMSettings, existing=None):
     result = dict(existing or {})
-    # Keep requests small enough for an ordinary provider's context window.
+    # Leave room for the translation in the managed server's 4096-token context.
+    batch_limit = 1800 if uses_managed_model(settings) else 9500
     remaining = iter(p for p in section.paragraphs if p.text.strip() and p.id not in result)
     current = next(remaining, None)
     issue = None
     while current is not None:
         originals = {}
         size = 0
-        while current is not None and (not originals or size + len(current.text) <= 9500):
+        while current is not None and (not originals or size + len(current.text) <= batch_limit):
             originals[current.id] = current.text
             size += len(current.text)
             current = next(remaining, None)

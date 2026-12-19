@@ -5,7 +5,7 @@ from statistics import median
 
 import pymupdf as fitz
 
-from .layout import LIST, merge_baselines, native_tables, reconstruct_prose
+from .layout import LIST, has_math_prose, merge_baselines, native_tables, normalize_pdf_text, reconstruct_prose
 from .models import Anchor, PaperBuilder, PaperDocument
 from .references import CAPTION, EQUATION_END, key_for, label_for, link_references
 
@@ -66,7 +66,7 @@ def extract_blocks(page: fitz.Page) -> list[Block]:
         lines = []
         for line in raw.get("lines", []):
             spans = line["spans"]
-            text = "".join(span["text"] for span in spans).strip()
+            text = normalize_pdf_text("".join(span["text"] for span in spans)).strip()
             if text and abs(line["dir"][1]) < .15:
                 lines.append(Block(text, fitz.Rect(line["bbox"]), max(span["size"] for span in spans),
                                    any(span["flags"] & 16 for span in spans)))
@@ -94,7 +94,7 @@ def extract_blocks(page: fitz.Page) -> list[Block]:
                     blocks.append(merge(group))
                     group = []
                 blocks.append(line)
-            elif EQUATION_END.search(line.text):
+            elif EQUATION_END.search(line.text) and not has_math_prose(line.text):
                 if group:
                     blocks.append(merge(group))
                     group = []
@@ -325,7 +325,10 @@ def parse_pdf(source: Path | bytes, paper_id: str, output: Path, filename: str |
             split = column_split(blocks, page.rect)
             if split is not None:
                 previous_split = split / page.rect.width
-            elif previous_split is not None and not any(item.box.width > page.rect.width * .68 for item in blocks):
+            elif previous_split is not None and not any(
+                item.box.width > page.rect.width * .68 and item.lines > 1
+                and len(item.text) > 115 and not CAPTION.match(item.text) for item in blocks
+            ):
                 split = previous_split * page.rect.width
             blocks = extend_captions(blocks, split, page.rect, body_size)
             hidden, table_rects = extract_anchors(page, blocks, split, paper_id, assets, anchors)

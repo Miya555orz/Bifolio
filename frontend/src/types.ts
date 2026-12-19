@@ -129,7 +129,11 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
     }
     return data as T
   }
-  const response = await fetch('/api/papers' + path, options)
+  return backendApi<T>('/api/papers' + path, options)
+}
+
+export async function backendApi<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(path, options)
   if (!response.ok) {
     const detail = (await response.json().catch(() => null))?.detail
     throw new ApiError(response.status, typeof detail === 'string' ? detail : detail?.error || `Request failed (${response.status}).`, detail?.reason)

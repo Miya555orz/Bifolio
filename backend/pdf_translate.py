@@ -1,13 +1,17 @@
 import html
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf as fitz
 
 from . import pdf_export, research
+from .layout import INLINE_MATH, has_math_prose, normalize_pdf_text
 from .models import PaperDocument
+from .parser import Block, column_split
+from .provider import uses_managed_model
 
 TARGET_LANGUAGES: dict[str, tuple[str, str]] = {
     "zh": ("Simplified Chinese", "简体中文"),
@@ -129,6 +133,7 @@ class PageBlock:
     bold: bool
     centered: bool
     rich: str = ""
+    column_edge: float | None = None
 
 
 def normalize_lang(lang: str) -> str:
@@ -138,7 +143,7 @@ def normalize_lang(lang: str) -> str:
     return code
 
 
-def _three_line_table_rects(page: fitz.Page) -> list[fitz.Rect]:
+def _three_line_table_rects(page: fitz.Page, split: float | None) -> list[fitz.Rect]:
     """Detect academic booktabs / three-line tables from stacked horizontal vector rules."""
     bounds = page.rect
     rules: list[fitz.Rect] = []
@@ -149,10 +154,17 @@ def _three_line_table_rects(page: fitz.Page) -> list[fitz.Rect]:
     if len(rules) < 2:
         return []
     rules.sort(key=lambda r: (r.y0, r.x0))
-    # Merge nearly co-linear horizontal rules (e.g. split table header rules)
+    def side(rect: fitz.Rect) -> int:
+        if split is None or rect.x0 < split < rect.x1:
+            return 0
+        return -1 if rect.x1 <= split else 1
+
+    # Join fragments of a single rule without bridging the column gutter.
     merged_rules: list[fitz.Rect] = []
     for r in rules:
-        if merged_rules and abs(r.y0 - merged_rules[-1].y0) < 4.0 and r.x0 <= merged_rules[-1].x1 + 25:
+        if (merged_rules and side(r) == side(merged_rules[-1])
+                and abs(r.y0 - merged_rules[-1].y0) < 4.0
+                and max(r.x0, merged_rules[-1].x0) <= min(r.x1, merged_rules[-1].x1) + 25):
             merged_rules[-1] = merged_rules[-1] | r
         else:
             merged_rules.append(r)
@@ -170,7 +182,8 @@ def _three_line_table_rects(page: fitz.Page) -> list[fitz.Rect]:
             cand = merged_rules[j]
             # Same horizontal span (within tolerance) and reasonable table height
             overlap_x = min(top.x1, cand.x1) - max(top.x0, cand.x0)
-            if overlap_x >= min(top.width, cand.width) * 0.65 and (cand.y1 - group[-1].y0) <= 260:
+            if (side(top) == side(cand) and overlap_x >= max(top.width, cand.width) * 0.65
+                    and cand.y1 - top.y0 <= 260):
                 group.append(cand)
                 used[j] = True
         if len(group) >= 2:
@@ -180,25 +193,29 @@ def _three_line_table_rects(page: fitz.Page) -> list[fitz.Rect]:
                 max(r.x1 for r in group) + 6,
                 max(r.y1 for r in group) + 2,
             ) & bounds
+            if side(top) == -1:
+                box.x1 = min(box.x1, split)
+            elif side(top) == 1:
+                box.x0 = max(box.x0, split)
             if not (22 <= box.height <= bounds.height * 0.72):
                 continue
             # Guard against stacked decorative rules that merely span a prose column:
             # a real data table holds few alphabetic characters, while a paragraph
             # enclosed by stray rules is dense with words. Treat those as prose.
             try:
-                inside = page.get_text("text", clip=box) or ""
+                inside = normalize_pdf_text(page.get_text("text", clip=box) or "")
             except Exception:
                 inside = ""
             words = len(re.findall(r"[A-Za-z]{2,}", inside))
             letters_inside = sum(1 for ch in inside if ch.isalpha())
             long_lines = sum(1 for line in inside.splitlines() if len(line.strip()) >= 45)
-            if words >= 40 and letters_inside >= 220 and long_lines >= 2:
+            if letters_inside >= 220 and (words >= 40 or long_lines >= 2):
                 continue
             tables.append(box)
     return tables
 
 
-def _protected_figure_rects(page: fitz.Page) -> list[fitz.Rect]:
+def _protected_figure_rects(page: fitz.Page, split: float | None) -> list[fitz.Rect]:
     bounds = page.rect
     protected: list[fitz.Rect] = []
     for info in page.get_image_info(xrefs=False):
@@ -221,7 +238,7 @@ def _protected_figure_rects(page: fitz.Page) -> list[fitz.Rect]:
                 protected.append(rect)
     except Exception:
         pass
-    protected.extend(_three_line_table_rects(page))
+    protected.extend(_three_line_table_rects(page, split))
     return protected
 
 
@@ -258,7 +275,7 @@ def _clean_block_text(block: dict) -> tuple[str, float, bool, float]:
                     bold_chars += count
                 if MATH_FONT_RE.search(font):
                     math_chars += count
-        joined = "".join(parts).strip()
+        joined = normalize_pdf_text("".join(parts)).strip()
         if joined:
             lines_out.append(joined)
     merged = ""
@@ -293,7 +310,7 @@ def _rich_block_text(block: dict) -> str:
     """
     lines: list[list[tuple[str, bool]]] = []
     for line in block.get("lines", ()):
-        spans = [(span.get("text", ""), _span_is_bold(span)) for span in line.get("spans", ())]
+        spans = [(normalize_pdf_text(span.get("text", "")), _span_is_bold(span)) for span in line.get("spans", ())]
         spans = [(raw, bold) for raw, bold in spans if raw]
         if spans and "".join(raw for raw, _ in spans).strip():
             lines.append(spans)
@@ -339,17 +356,13 @@ def _is_translatable(text: str, rect: fitz.Rect, page_rect: fitz.Rect, math_rati
     if non_space == 0:
         return False
     ratio = letters / non_space
-    # Running prose that merely embeds an inline formula (e.g. "... for u,v in R^d.
-    # Note that cosine similarity is widely used in retrieval-based LLM systems")
-    # must still be translated; otherwise the paragraph is neither translated nor
-    # redacted and the original English stays visible on the rendered page.
-    prose_like = len(re.findall(r"[A-Za-z]{2,}", text)) >= 10 and letters >= 50
-    # Protect display equations and math-heavy formula fragments.
-    if not prose_like:
-        if math_ratio >= 0.20 and len(text) < 200:
-            return False
-        if len(text) < 140 and EQUATION_SYNTAX_RE.search(text):
-            return False
+    # Judge the words around inline notation separately from the formula.
+    contains_math = (
+        math_ratio >= 0.20 or INLINE_MATH.search(text) or EQUATION_SYNTAX_RE.search(text)
+        or any(not ch.isascii() and unicodedata.category(ch) == "Sm" for ch in text)
+    )
+    if contains_math:
+        return has_math_prose(text)
     # Protect short equation/table rows dominated by digits or operators.
     digits = sum(1 for ch in text if ch.isdigit())
     if len(text) < 110 and digits / max(1, len(text)) > 0.25 and not re.match(r"^(?:Table|Fig\.?|Figure|表|图)\s+\d+", text, re.I):
@@ -363,14 +376,53 @@ def _is_translatable(text: str, rect: fitz.Rect, page_rect: fitz.Rect, math_rati
     return True
 
 
+def _spans_columns(rect: fitz.Rect, split: float, width: float) -> bool:
+    return rect.width > width * 0.46 and rect.x0 < split - 10 and rect.x1 > split + 10
+
+
+def _split_column_blocks(blocks: list[dict], split: float | None, width: float):
+    if split is None:
+        yield from blocks
+        return
+    for block in blocks:
+        group = []
+        box = fitz.Rect()
+        previous_side = None
+        for line in block["lines"]:
+            rect = fitz.Rect(line["bbox"])
+            side = None if _spans_columns(rect, split, width) else rect.x0 >= split
+            if group and side != previous_side:
+                yield {"bbox": box, "lines": group}
+                group, box = [], fitz.Rect()
+            group.append(line)
+            box |= rect
+            previous_side = side
+        if group:
+            yield {"bbox": box, "lines": group}
+
+
+def _clamp_to_column(rect: fitz.Rect, block: PageBlock) -> fitz.Rect:
+    split = block.column_edge
+    if split is not None:
+        if block.rect.x0 < split:
+            rect.x1 = min(rect.x1, split)
+        else:
+            rect.x0 = max(rect.x0, split)
+    return rect
+
+
 def extract_page_blocks(page: fitz.Page) -> list[PageBlock]:
     bounds = page.rect
-    protected = _protected_figure_rects(page)
     raw = page.get_text("dict", flags=fitz.TEXT_DEHYPHENATE | fitz.TEXTFLAGS_TEXT)
+    text_blocks = [block for block in raw.get("blocks", ()) if block.get("type") == 0]
+    lines = [
+        Block(normalize_pdf_text("".join(span["text"] for span in line["spans"])), fitz.Rect(line["bbox"]), 0)
+        for block in text_blocks for line in block["lines"]
+    ]
+    split = column_split(lines, bounds)
+    protected = _protected_figure_rects(page, split)
     candidates: list[PageBlock] = []
-    for block in raw.get("blocks", ()):
-        if block.get("type") != 0:
-            continue
+    for block in _split_column_blocks(text_blocks, split, bounds.width):
         rect = fitz.Rect(block["bbox"]) & bounds
         if rect.is_empty or _inside_protected(rect, protected):
             continue
@@ -379,6 +431,9 @@ def extract_page_blocks(page: fitz.Page) -> list[PageBlock]:
             continue
         center_offset = abs((rect.x0 + rect.x1) / 2 - bounds.width / 2)
         centered = center_offset < bounds.width * 0.06 and rect.width < bounds.width * 0.84 and font_size >= 11.5
+        column_edge = None
+        if split is not None and not _spans_columns(rect, split, bounds.width):
+            column_edge = split
         candidates.append(PageBlock(
             id="",
             rect=rect,
@@ -387,6 +442,7 @@ def extract_page_blocks(page: fitz.Page) -> list[PageBlock]:
             bold=is_bold,
             centered=centered,
             rich=_rich_block_text(block),
+            column_edge=column_edge,
         ))
     # Drop only true duplicate math/subscript fragments that would collide during
     # redaction. Adjacent prose blocks can share a few points of bbox overlap (inline
@@ -413,7 +469,7 @@ def extract_page_blocks(page: fitz.Page) -> list[PageBlock]:
                     break
                 continue
             # True duplicate formula fragment: drop the smaller copy.
-            if blk.rect.get_area() < other.rect.get_area() or (blk.rect.height < 26 and other.rect.height < 26):
+            if blk.rect.get_area() < other.rect.get_area() or (blk.rect == other.rect and j < i):
                 overlap_conflict = True
                 break
         if not overlap_conflict:
@@ -425,6 +481,7 @@ def extract_page_blocks(page: fitz.Page) -> list[PageBlock]:
                 bold=blk.bold,
                 centered=blk.centered,
                 rich=blk.rich,
+                column_edge=blk.column_edge,
             ))
     return filtered
 
@@ -465,7 +522,7 @@ async def translate_blocks(
         "If a block is already in the target language, return it cleanly as-is. "
         "Return ONLY one valid JSON object mapping the exact same keys to translated strings."
     )
-    for chunk in _chunk_blocks(blocks):
+    for chunk in _chunk_blocks(blocks, max_chars=1800 if uses_managed_model(settings) else 5500):
         payload = {block.id: block.rich or block.text for block in chunk}
         reply = research.parse_json(await research.complete(settings, instructions, json.dumps(payload, ensure_ascii=False)))
         if not isinstance(reply, dict):
@@ -473,7 +530,9 @@ async def translate_blocks(
         for block in chunk:
             value = reply.get(block.id)
             if isinstance(value, str) and value.strip():
-                cleaned = " ".join(value.split())
+                cleaned = " ".join(normalize_pdf_text(value).split())
+                if not cleaned:
+                    continue
                 if block.rich:
                     cleaned = _normalize_bold_tags(cleaned)
                 else:
@@ -508,7 +567,7 @@ def _safe_box_for_block(block: PageBlock, all_blocks: list[PageBlock], bounds: f
         horiz_overlap = min(block.rect.x1, other.rect.x1) - max(block.rect.x0, other.rect.x0)
         if horiz_overlap > 4.0 and other.rect.y0 >= block.rect.y1 - 1.5:
             max_y1 = min(max_y1, max(block.rect.y1, other.rect.y0 - 1.5))
-    return fitz.Rect(block.rect.x0, block.rect.y0, block.rect.x1, max_y1)
+    return _clamp_to_column(fitz.Rect(block.rect.x0, block.rect.y0, block.rect.x1, max_y1), block)
 
 
 def render_translated_page_pdf(
@@ -528,7 +587,8 @@ def render_translated_page_pdf(
         out.insert_pdf(src, from_page=page_number - 1, to_page=page_number - 1)
         page = out[0]
         bounds = page.rect
-        to_replace = [block for block in blocks if translations.get(block.id)]
+        cleaned = {key: normalize_pdf_text(value).strip() for key, value in translations.items()}
+        to_replace = [block for block in blocks if cleaned.get(block.id)]
         if to_replace:
             for block in to_replace:
                 redact_rect = fitz.Rect(
@@ -537,13 +597,13 @@ def render_translated_page_pdf(
                     min(bounds.width, block.rect.x1 + 0.8),
                     min(bounds.height, block.rect.y1 + 0.8),
                 )
-                page.add_redact_annot(redact_rect, fill=(1, 1, 1))
+                page.add_redact_annot(_clamp_to_column(redact_rect, block), fill=False)
             page.apply_redactions(
                 images=fitz.PDF_REDACT_IMAGE_NONE,
                 graphics=fitz.PDF_REDACT_LINE_ART_NONE,
             )
             for block in to_replace:
-                text = translations[block.id]
+                text = cleaned[block.id]
                 box = _safe_box_for_block(block, blocks, bounds)
                 base_size = round(max(7.0, min(18.0, block.font_size * (0.93 if lang_code in {"zh", "ja", "ko"} else 0.95))), 2)
                 weight = "700" if block.bold else "400"
@@ -556,8 +616,7 @@ def render_translated_page_pdf(
                 insert_kwargs = {"archive": font_assets[0]} if font_assets is not None else {}
                 spare, _ = page.insert_htmlbox(box, safe_html, css=css, **insert_kwargs)
                 if spare < 0:
-                    # Clean retry with tighter leading so long translations never clip.
-                    page.draw_rect(box, color=None, fill=(1, 1, 1))
+                    # Try tighter leading before giving up on fitting the block.
                     tight_size = round(max(5.8, base_size * 0.82), 2)
                     tight_css = _block_css(
                         font_family=font_family, size=tight_size, weight=weight,
@@ -573,7 +632,7 @@ def cache_dir(paper_folder: Path, target_lang: str) -> Path:
     return paper_folder / "bilingual_pdf" / normalize_lang(target_lang)
 
 
-LAYOUT_CACHE_VERSION = "3"
+LAYOUT_CACHE_VERSION = "4"
 
 
 def cached_page_path(paper_folder: Path, target_lang: str, page_number: int) -> Path:

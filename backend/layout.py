@@ -1,10 +1,37 @@
 import re
+import unicodedata
 
 
 COVER_LABEL = re.compile(
     r"^(?:课程名称|课程名|项目名称|项目名|学院|专业|姓名|报告人|学号|指导教师|指导老师|"
     r"实验时间|提交时间|实验名称|实验日期|年级|班级|院系|日期|作者|题目|学校)(?:[:：])?$"
 )
+PDF_GLYPH_ARTIFACTS = re.compile(r"[\x00\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]")
+INLINE_MATH = re.compile(r"(?<!\\)\${1,2}[^$\n]+(?<!\\)\${1,2}")
+PROSE_WORDS = re.compile(r"\b[A-Za-z]{2,}\b(?!\s*\()")
+PROSE_CUES = {
+    "a", "an", "and", "are", "assume", "choose", "consider", "define", "for", "from", "is",
+    "let", "of", "require", "set", "the", "use", "we", "when", "where", "with",
+}
+
+
+def normalize_pdf_text(text: str) -> str:
+    return unicodedata.normalize("NFKC", PDF_GLYPH_ARTIFACTS.sub("", text))
+
+
+def has_math_prose(text: str) -> bool:
+    outside_math = INLINE_MATH.sub(" ", text)
+    words = PROSE_WORDS.findall(outside_math)
+    cjk = re.findall(r"[\u3400-\u9fff\u3041-\u30ff\uac00-\ud7af]", outside_math)
+    return (
+        len(words) >= 4
+        or len(cjk) >= 4
+        or (outside_math.rstrip().endswith((".", "!", "?", "。", "！", "？")) and len(words) + len(cjk) >= 2)
+        or (bool(words or cjk) and outside_math != text)
+        or any(word.lower() in PROSE_CUES for word in words)
+    )
+
+
 HAN = re.compile(r"[\u3400-\u9fff]")
 CJK_SHORT = re.compile(r"^[\u3400-\u9fff]{1,4}$")
 LIST = re.compile(r"^(?:[•·●▪–-]\s+|\(?\d+[.)、]\s*|[一二三四五六七八九十]+[、．])")
@@ -66,8 +93,8 @@ def merge_baselines(blocks, split, merge, *, cover=False):
                 merged.text = combined
                 output.append(merged)
                 removed.update(id(b) for b in row[start:i+1])
-            elif cover and "：" in combined and COVER_LABEL.fullmatch(combined.split("：", 1)[0]):
-                row[i].text = combined
+            elif cover and ":" in combined and COVER_LABEL.fullmatch(combined.split(":", 1)[0]):
+                row[i].text = combined.replace(":", "：", 1)
                 row[i].tag = "metadata"
             i += 1
     return [b for b in blocks if id(b) not in removed] + output
@@ -106,7 +133,7 @@ def native_tables(page, blocks, table_rects):
         if any((box & visual).get_area() >= box.get_area() * .55 for visual in table_rects):
             hidden.update(inside)
             continue
-        rows = [[cover_text((cell or "").replace("\n", " ")) for cell in row] for row in table.extract()]
+        rows = [[cover_text(normalize_pdf_text((cell or "").replace("\n", " "))) for cell in row] for row in table.extract()]
         rows = [row for row in rows if any(row)]
         if len(rows) < 2 or sum(sum(bool(cell) for cell in row) >= 2 for row in rows) < 2:
             continue
