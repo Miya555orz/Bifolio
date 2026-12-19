@@ -519,12 +519,27 @@ async def make_digest(paper: PaperDocument, request: ResearchRequest) -> Digest:
     return Digest(**output) if output["tldr"] else fallback
 
 
+_AUTHOR_FOOTNOTE_RE = re.compile(
+    r"^\s*[*†‡§∗]?\s*(?:equal contribution|listing order is random|corresponding author|"
+    r"work performed (?:while|at)|preprint\.\s*under review|proceedings of the|"
+    r"arxiv:\d{4}\.\d+)",
+    re.I,
+)
+_QA_GLOBAL_INTENT_RE = re.compile(
+    r"中心|核心|主旨|主题|内容|讲了什么|讲什么|说的是|说了什么|总结|概述|摘要|大意|贡献|创新|"
+    r"summary|overview|main\s+idea|main\s+point|central|thesis|about|contribution|novel",
+    re.I,
+)
 _QA_INTENT_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (r"局限|不足|缺点|限制|未来|改进|limitation|future\s+work|drawback|weakness", ("limitations", "tldr")),
     (r"实验|结果|性能|指标|效果|数据|对比|消融|bleu|accuracy|experiment|result|evaluat|benchmark|performance", ("key_results", "tldr")),
     (r"方法|架构|模型|原理|机制|流程|设计|算法|实现|怎么|如何|method|architecture|approach|model|design|how\s+does", ("method_points", "contributions", "tldr")),
-    (r"核心|主旨|内容|讲了什么|总结|概述|摘要|贡献|创新|问题|背景|动机|summary|overview|main\s+idea|about|contribution|novel|problem", ("tldr", "contributions", "method_points")),
+    (r"中心|核心|主旨|主题|内容|讲了什么|讲什么|说的是|说了什么|总结|概述|摘要|大意|贡献|创新|问题|背景|动机|summary|overview|main\s+idea|main\s+point|central|thesis|about|contribution|novel|problem", ("tldr", "contributions", "method_points")),
 )
+
+
+def _is_author_footnote(text: str) -> bool:
+    return bool(_AUTHOR_FOOTNOTE_RE.search(text))
 
 
 def _fallback_evidence(paper: PaperDocument, question: str, limit: int = 5) -> list[Evidence]:
@@ -533,9 +548,22 @@ def _fallback_evidence(paper: PaperDocument, question: str, limit: int = 5) -> l
     seen: set[str] = set()
 
     def add(item: Evidence):
-        if item.paragraph_id not in seen and len(picked) < limit:
+        if item.paragraph_id not in seen and len(picked) < limit and not _is_author_footnote(item.text):
             seen.add(item.paragraph_id)
             picked.append(item)
+
+    # Always prioritize real Abstract / Introduction prose for global overview questions.
+    if _QA_GLOBAL_INTENT_RE.search(question):
+        for section in paper.sections:
+            if re.search(r"abstract|introduction|overview|摘要|引言|概述", section.title, re.I):
+                for paragraph in section.paragraphs:
+                    if len(paragraph.text.strip()) >= 60 and not _is_author_footnote(paragraph.text):
+                        add(Evidence(section_id=section.id, paragraph_id=paragraph.id,
+                                     page=paragraph.page, text=paragraph.text))
+                        if len(picked) >= 3:
+                            break
+            if len(picked) >= 3:
+                break
 
     buckets: tuple[str, ...] = ("tldr", "contributions", "method_points", "key_results")
     for pattern, mapped in _QA_INTENT_BUCKETS:
@@ -555,14 +583,20 @@ def _fallback_evidence(paper: PaperDocument, question: str, limit: int = 5) -> l
 
 
 async def answer_question(paper: PaperDocument, request: Question):
-    evidence = retrieve(paper, request.question)
+    evidence = [item for item in retrieve(paper, request.question) if not _is_author_footnote(item.text)]
     paper_sample = " ".join(p.text for s in paper.sections[:3] for p in s.paragraphs[:3])[:1200]
     paper_lang: Language = "zh" if target_language(paper_sample) == "en" else "en"
     q_lang: Language = "zh" if target_language(request.question) == "en" else "en"
     has_provider = bool(provider_settings(request.settings)[0])
 
+    # For global summary/central-idea questions, anchor Abstract/Introduction first.
+    if _QA_GLOBAL_INTENT_RE.search(request.question):
+        anchors = _fallback_evidence(paper, request.question, limit=4)
+        seen = {item.paragraph_id for item in anchors}
+        evidence = anchors + [item for item in evidence if item.paragraph_id not in seen]
+
     # Cross-lingual query expansion when asking in Chinese about an English paper (or vice versa).
-    if has_provider and (not evidence or q_lang != paper_lang):
+    if has_provider and (len(evidence) < 2 or q_lang != paper_lang) and not _QA_GLOBAL_INTENT_RE.search(request.question):
         target_name = "English" if paper_lang == "en" else "Simplified Chinese"
         try:
             expanded = await complete(
@@ -572,14 +606,16 @@ async def answer_question(paper: PaperDocument, request: Question):
                 max_tokens=64,
                 timeout=15,
             )
-            extra = retrieve(paper, expanded)
+            extra = [item for item in retrieve(paper, expanded) if not _is_author_footnote(item.text)]
             seen = {item.paragraph_id for item in evidence}
             evidence = evidence + [item for item in extra if item.paragraph_id not in seen]
         except ProviderError:
             pass
 
-    if not evidence:
-        evidence = _fallback_evidence(paper, request.question)
+    if len(evidence) < 3:
+        extra_fb = _fallback_evidence(paper, request.question, limit=5)
+        seen = {item.paragraph_id for item in evidence}
+        evidence = evidence + [item for item in extra_fb if item.paragraph_id not in seen]
     if not evidence:
         return {"answer": None, "evidence": []}
 
