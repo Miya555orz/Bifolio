@@ -3,7 +3,7 @@
 <h1>Bifolio</h1>
 
 <p><strong>Bifolio: A Privacy-First, Offline-Ready Local PDF Reader Built for Researchers</strong></p>
-<p><sub>100% Local-First · Layout-Preserving Side-by-Side Bilingual PDF · Native PDF Annotation Write-Back · Supports Local LLMs (Ollama / vLLM)</sub></p>
+<p><sub>100% Local-First · Layout-Preserving Side-by-Side Bilingual PDF · Native PDF Annotation Write-Back · Built-In <code>llama.cpp</code> Local GGUF Support (No API Key)</sub></p>
 
 <p>
   <a href="./README.md">简体中文</a> ·
@@ -42,7 +42,7 @@ Unpublished manuscripts, double-blind review drafts, and lab technical reports *
 > **100% Offline-Capable Privacy + Layout-Preserving Bilingual PDF + Native PDF Annotation Write-Back**
 
 - **Full core workflow with zero API keys**: Read original PDFs, highlight in 4 colors, box figures/equations, export native annotated PDFs, inspect pinned figures, browse offline logic maps, and run local BM25 Q&amp;A completely offline.
-- **Air-gapped AI option**: Connect local **Ollama / vLLM / LM Studio** (or your own OpenAI-compatible key) with zero intermediary proxy servers.
+- **Air-gapped AI option**: Built-in **`llama.cpp` (`llama-server`) manager** inside Settings — download a starter GGUF model (`Qwen2.5-1.5B-Instruct Q4_K_M`), auto-fallback from GPU offload to CPU, or connect local **Ollama / vLLM / LM Studio** with zero API key required on `127.0.0.1` / `localhost`.
 
 | Pain Point | Browser Translators<br><sub>(Immersive Translate)</sub> | Reference Readers<br><sub>(Zotero / MarginNote)</sub> | Cloud PDF Copilots<br><sub>(ChatPDF, etc.)</sub> | **Bifolio** |
 | :--- | :---: | :---: | :---: | :---: |
@@ -58,8 +58,8 @@ Unpublished manuscripts, double-blind review drafts, and lab technical reports *
 
 ### 1. Side-by-Side Original + Translated PDF (Figures, Equations &amp; Tables Protected)
 - Switch to **`Split PDF`** for a full-width, page-aligned dual PDF layout.
-- Powered by PyMuPDF structural detection: protects **images, vector figures, LaTeX math-font equations, and three-line academic tables (booktabs)**, performs text-only redaction (`PDF_REDACT_IMAGE_NONE + PDF_REDACT_LINE_ART_NONE`), and reflows translations strictly inside column bounds via `insert_htmlbox` — outputting **true selectable vector PDFs**.
-- Select from **7 target languages** (`ZH / EN / JA / KO / FR / DE / ES`) with per-page disk caching.
+- Powered by PyMuPDF structural detection: protects **images, vector figures, LaTeX math-font equations, and three-line academic tables (booktabs)**, performs text-only redaction (`PDF_REDACT_IMAGE_NONE + PDF_REDACT_LINE_ART_NONE`), normalizes extracted/rendered text with **`NFKC` + private-use glyph stripping**, keeps inline-math prose translatable, and reflows translations strictly inside column bounds via `insert_htmlbox` — outputting **true selectable vector PDFs**.
+- Select from **7 target languages** (`ZH / EN / JA / KO / FR / DE / ES`) with per-page disk caching (`v4`).
 - One-click **`Export Side-by-Side PDF`** (landscape 2-up original + translated sheets with native highlights &amp; notes appendix, ideal for iPad GoodNotes / Notability) or **`Export Translated PDF`**.
 
 ### 2. Zotero-Style Native PDF Annotations &amp; Write-Back Export
@@ -139,7 +139,10 @@ uvicorn backend.main:app --host 127.0.0.1 --port 8000
 cd frontend && npm ci && npm run dev
 ```
 
-Configure any OpenAI-compatible API (**DeepSeek / Qwen / SiliconFlow / OpenAI / Ollama**) under **Settings (⚙️)** — stored locally in your browser.
+### Configure AI (Optional — True Offline Local Mode Included)
+Open **Settings (⚙️)** in the bottom-left activity rail:
+- **Local Offline AI (No API Key)**: Manage `llama-server` and local `data/models/*.gguf` files directly, download the starter `Qwen2.5-1.5B-Instruct Q4_K_M` model in one click, and switch to loopback `127.0.0.1` with no API key (also works with Ollama / vLLM / LM Studio).
+- **Cloud OpenAI-Compatible API**: Choose **DeepSeek / Qwen / SiliconFlow / OpenAI** or any compatible endpoint and click **Test Connection** — keys stay strictly in browser `localStorage`.
 
 ---
 
@@ -155,7 +158,7 @@ flowchart LR
   Cache --> Out["Side-by-Side Bilingual PDF · Native Annotated PDF · Obsidian MD · BibTeX"]
 ```
 
-Verified with **22 automated backend tests** (including two-column equation/booktabs table protection, 2-up bilingual PDF export, native annotation write-back, and Zotero/BibTeX sync) and GitHub Actions CI:
+Verified with **27 automated backend tests** (including two-column equation/booktabs table protection, `NFKC` &amp; private-use glyph normalization, local `llama.cpp` server management &amp; keyless loopback, 2-up bilingual PDF export, native annotation write-back, and Zotero/BibTeX sync) and GitHub Actions CI:
 
 ```bash
 python -m pytest -v
@@ -173,7 +176,7 @@ Every contribution matters — **even opening an Issue with a tricky two-column 
 - 🛠 **Pull Requests**: [CONTRIBUTING.md](./CONTRIBUTING.md)
 
 <a href="https://github.com/Miya555orz/Bifolio/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=Miya555orz/Bifolio" alt="Bifolio Contributors" />
+  <img src="https://contrib.rocks/image?repo=Miya555orz/Bifolio&v=2" alt="Bifolio Contributors" />
 </a>
 
 ---

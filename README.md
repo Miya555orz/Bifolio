@@ -3,7 +3,7 @@
 <h1>Bifolio</h1>
 
 <p><strong>Bifolio：注重隐私，更适合科研工作者的本地 PDF 阅读器</strong></p>
-<p><sub>100% 本地离线优先 · 排版保留的左右对照 PDF · 原生批注回写导出 · 支持本地大模型（Ollama / vLLM）零云端外发</sub></p>
+<p><sub>100% 本地离线优先 · 排版保留的左右对照 PDF · 原生批注回写导出 · 内置 <code>llama.cpp</code> 本地 GGUF 模型（免 API Key）</sub></p>
 
 <p>
   <a href="./README.md"><b>简体中文</b></a> ·
@@ -42,7 +42,7 @@
 > **100% 本地离线可用 + 排版保留对照 PDF + 原生批注回写导出**
 
 - **零 API 密钥也能完整精读**：原版 PDF 阅读、4 色划词高亮、区域框选、原生批注回写导出、图表公式固定对照、离线逻辑导图与 BM25 原文溯源问答全部本地运行，断网照常工作。
-- **需要翻译/导读也能彻底不出内网**：支持接入本机 **Ollama / vLLM / LM Studio** 等任意 OpenAI 兼容本地模型，或按需使用你自己的 API Key，不经任何第三方中转服务器。
+- **需要翻译/导读也能彻底不出内网**：设置页内置 **`llama.cpp` 本地离线推理管理**，支持一键下载入门模型（`Qwen2.5-1.5B-Instruct Q4_K_M`）、优先 GPU offload 失败自动回退 CPU，并兼容本机 **Ollama / vLLM / LM Studio**，全部本地回环地址**免填 API Key**，不经任何第三方中转服务器。
 
 | 核心痛点 | 浏览器翻译插件<br><sub>(沉浸式翻译 / 知云)</sub> | 传统文献阅读器<br><sub>(Zotero / MarginNote)</sub> | 在线 PDF AI<br><sub>(ChatPDF 等 SaaS)</sub> | **Bifolio** |
 | :--- | :---: | :---: | :---: | :---: |
@@ -58,8 +58,8 @@
 
 ### 1. 左原 PDF · 右排版保留译文 PDF（护图 · 护公式 · 护三线表）
 - 点击顶部 **`对照 PDF`**，自动隐藏左右侧栏进入全宽双栏模式，**逐页严格对齐**。
-- 底层基于 PyMuPDF 自动识别并保护 **图像、矢量架构图、LaTeX 数学字体公式与学术三线表（booktabs）**，只对正文段落执行无损文字层擦除（`PDF_REDACT_IMAGE_NONE + PDF_REDACT_LINE_ART_NONE`）并通过 `insert_htmlbox` 严控双栏边界写入译文，**生成真正可选中复制的矢量译文 PDF**。
-- 支持 **简体中文 / English / 日本語 / 한국어 / Français / Deutsch / Español** 7 种语言任选，按页磁盘缓存，重复打开零开销。
+- 底层基于 PyMuPDF 自动识别并保护 **图像、矢量架构图、LaTeX 数学字体公式与学术三线表（booktabs）**，只对正文段落执行无损文字层擦除（`PDF_REDACT_IMAGE_NONE + PDF_REDACT_LINE_ART_NONE`）并通过 `insert_htmlbox` 严控双栏边界写入译文；提取与回写全程执行 **`NFKC` 归一化并清理私用区字符**，保留含行内公式的正文句子，**生成真正可选中复制的矢量译文 PDF**。
+- 支持 **简体中文 / English / 日本語 / 한국어 / Français / Deutsch / Español** 7 种语言任选，按页磁盘缓存（`v4`），重复打开零开销。
 - 一键导出 **`导出左右对照 PDF`**（2-up 横版左原右译 + 原生批注回写，直接丢进 iPad GoodNotes / Notability 精读）或 **`导出译文 PDF`**。
 
 ### 2. Zotero 级原版 PDF 批注与原生 PDF 回写导出
@@ -139,8 +139,10 @@ uvicorn backend.main:app --host 127.0.0.1 --port 8000
 cd frontend && npm ci && npm run dev
 ```
 
-### 配置 AI 接口（可选）
-点右上角 **⚙️ 设置**，一键选择 **DeepSeek / 通义千问 Qwen / 硅基流动 / OpenAI** 或任意 OpenAI 兼容接口（含本地 Ollama/vLLM），点击 **「测试连接」** 即可。密钥仅保存在当前浏览器 `localStorage`，不经过任何第三方中转。
+### 配置 AI 接口（可选，支持真·离线本地模型）
+点左下角 **⚙️ 设置**：
+- **本地离线模式（零 API Key）**：内置 **`llama.cpp` 本地推理管理**，可直接扫描本机 `llama-server` 与 `data/models/*.gguf`，支持一键下载 `Qwen2.5-1.5B-Instruct Q4_K_M`、启停服务并一键切换为默认后端（`127.0.0.1` 回环地址自动免填密钥，兼容 Ollama / vLLM / LM Studio）。
+- **云端兼容 API**：一键选择 **DeepSeek / 通义千问 Qwen / 硅基流动 / OpenAI** 等任意 OpenAI 兼容接口并点击 **「测试连接」**。密钥仅保存在当前浏览器 `localStorage`，不经过任何第三方中转。
 
 ---
 
@@ -156,7 +158,7 @@ flowchart LR
   Cache --> Out["Side-by-Side Bilingual PDF · Native Annotated PDF · Obsidian MD · BibTeX"]
 ```
 
-项目包含 **22 项自动化后端测试**（覆盖双栏/公式/三线表保护、左右对照 PDF 与原生批注回写、arXiv 安全校验、CJK BM25 检索与 Zotero/BibTeX 同步）与 GitHub Actions 自动 CI：
+项目包含 **27 项自动化后端测试**（覆盖双栏/公式/三线表保护、`NFKC`/私用区字符归一化、本地 `llama.cpp` 服务管理与免密回环、左右对照 PDF 与原生批注回写、arXiv 安全校验、CJK BM25 检索与 Zotero/BibTeX 同步）与 GitHub Actions 自动 CI：
 
 ```bash
 python -m pytest -v
