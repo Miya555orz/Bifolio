@@ -519,10 +519,71 @@ async def make_digest(paper: PaperDocument, request: ResearchRequest) -> Digest:
     return Digest(**output) if output["tldr"] else fallback
 
 
+_QA_INTENT_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (r"局限|不足|缺点|限制|未来|改进|limitation|future\s+work|drawback|weakness", ("limitations", "tldr")),
+    (r"实验|结果|性能|指标|效果|数据|对比|消融|bleu|accuracy|experiment|result|evaluat|benchmark|performance", ("key_results", "tldr")),
+    (r"方法|架构|模型|原理|机制|流程|设计|算法|实现|怎么|如何|method|architecture|approach|model|design|how\s+does", ("method_points", "contributions", "tldr")),
+    (r"核心|主旨|内容|讲了什么|总结|概述|摘要|贡献|创新|问题|背景|动机|summary|overview|main\s+idea|about|contribution|novel|problem", ("tldr", "contributions", "method_points")),
+)
+
+
+def _fallback_evidence(paper: PaperDocument, question: str, limit: int = 5) -> list[Evidence]:
+    digest = offline_digest(paper)
+    picked: list[Evidence] = []
+    seen: set[str] = set()
+
+    def add(item: Evidence):
+        if item.paragraph_id not in seen and len(picked) < limit:
+            seen.add(item.paragraph_id)
+            picked.append(item)
+
+    buckets: tuple[str, ...] = ("tldr", "contributions", "method_points", "key_results")
+    for pattern, mapped in _QA_INTENT_BUCKETS:
+        if re.search(pattern, question, re.I):
+            buckets = mapped
+            break
+    for field in buckets:
+        for item in getattr(digest, field, ()):
+            add(item)
+    if len(picked) < limit:
+        for _, item in passages(paper):
+            if len(item.text.strip()) >= 40:
+                add(item)
+            if len(picked) >= limit:
+                break
+    return picked
+
+
 async def answer_question(paper: PaperDocument, request: Question):
     evidence = retrieve(paper, request.question)
+    paper_sample = " ".join(p.text for s in paper.sections[:3] for p in s.paragraphs[:3])[:1200]
+    paper_lang: Language = "zh" if target_language(paper_sample) == "en" else "en"
+    q_lang: Language = "zh" if target_language(request.question) == "en" else "en"
+    has_provider = bool(provider_settings(request.settings)[0])
+
+    # Cross-lingual query expansion when asking in Chinese about an English paper (or vice versa).
+    if has_provider and (not evidence or q_lang != paper_lang):
+        target_name = "English" if paper_lang == "en" else "Simplified Chinese"
+        try:
+            expanded = await complete(
+                request.settings,
+                f"Translate the user's question into 4 to 8 concise {target_name} search keywords for academic paper retrieval. Return only keywords separated by spaces.",
+                request.question,
+                max_tokens=64,
+                timeout=15,
+            )
+            extra = retrieve(paper, expanded)
+            seen = {item.paragraph_id for item in evidence}
+            evidence = evidence + [item for item in extra if item.paragraph_id not in seen]
+        except ProviderError:
+            pass
+
+    if not evidence:
+        evidence = _fallback_evidence(paper, request.question)
     if not evidence:
         return {"answer": None, "evidence": []}
+
+    evidence = evidence[:5]
     language = "Simplified Chinese" if request.lang == "zh" else "English"
     source = {"question": request.question,
               "passages": {item.paragraph_id: item.text[:3400] for item in evidence}}
@@ -532,8 +593,8 @@ async def answer_question(paper: PaperDocument, request: Question):
             json.dumps(source, ensure_ascii=False))
     except ProviderError:
         answer = None
-    ids = re.findall(r"\[(p_\d+)\]", answer or "")
-    cited = [item for item in evidence if item.paragraph_id in ids]
-    if answer and cited and len(set(ids)) == len(cited):
-        return {"answer": answer, "evidence": cited}
+    if answer and answer.strip():
+        ids = set(re.findall(r"\[(p_\d+)\]", answer))
+        cited = [item for item in evidence if item.paragraph_id in ids]
+        return {"answer": answer.strip(), "evidence": cited or evidence[:3]}
     return {"answer": None, "evidence": evidence[:3]}

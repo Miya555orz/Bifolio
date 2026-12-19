@@ -95,7 +95,9 @@ export function usePdfTranslate(
   const drain = useCallback(() => {
     const { paperId: currentPaper, lang: currentLang } = contextRef.current
     if (!currentPaper || staticDemo) return
-    while (activeCount.current < 2 && queued.current.length > 0) {
+    const isLocalUrl = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(settings.base_url.trim())
+    const maxConcurrency = isLocalUrl ? 2 : 4
+    while (activeCount.current < maxConcurrency && queued.current.length > 0) {
       const next = queued.current.shift()!
       const jobKey = `${currentPaper}:${currentLang}:${next.page}`
       if (inFlight.current.has(jobKey)) continue

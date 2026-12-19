@@ -88,7 +88,13 @@ export default function ResearchPanel({ paper, settings, lang, copy, jump, expla
       <h3><MessageCircle size={15} />{copy.qaTitle}</h3>
       <form className="question-form" onSubmit={event => { event.preventDefault(); void ask() }}>
         <textarea aria-label={copy.questionPlaceholder} placeholder={copy.questionPlaceholder} maxLength={1500}
-          value={question} onChange={event => setQuestion(event.target.value)} />
+          value={question} onChange={event => setQuestion(event.target.value)}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault()
+              if (!questionBusy && question.trim()) void ask()
+            }
+          }} />
         <button className="button primary small" disabled={questionBusy || !question.trim()}>{questionBusy ? copy.researchWorking : copy.ask}</button>
       </form>
       {submitted && <h4>{submitted}</h4>}

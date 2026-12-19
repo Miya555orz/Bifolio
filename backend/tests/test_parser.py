@@ -1337,3 +1337,38 @@ def test_local_llm_download_retries_and_publishes_only_verified_files(tmp_path, 
         assert model.read_bytes() == expected
         assert client.get(route + "/status").json()["models"] == [model.name]
         assert client.post(route + "/download").json()["state"] == "complete"
+
+
+def test_cross_lingual_qa_intent_fallback_and_query_expansion(tmp_path, monkeypatch):
+    from backend import main, research
+
+    monkeypatch.setattr(main, "DATA", tmp_path)
+    monkeypatch.setattr(main, "PAPERS", tmp_path / "papers")
+    main.PAPERS.mkdir()
+
+    with TestClient(main.app) as client:
+        # Offline: asking in Chinese about an English paper must return core overview evidence instead of empty []
+        res = client.post("/api/papers/paperlens-demo/qa", json={
+            "question": "这篇文章的核心内容是什么？", "lang": "zh",
+        })
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["answer"] is None and len(data["evidence"]) >= 1
+
+        # Online: cross-lingual query expansion runs and answers with inline [p_X] citations
+        calls = []
+
+        async def fake_complete(settings, instructions, source, *, max_tokens=None, timeout=None):
+            calls.append(instructions)
+            if "search keywords" in instructions:
+                return "overview figure table equation"
+            payload = json.loads(source)
+            first_id = next(iter(payload["passages"]))
+            return f"本文展示了一个带图表与公式的示例论文 [{first_id}]。"
+
+        monkeypatch.setattr(research, "complete", fake_complete)
+        res2 = client.post("/api/papers/paperlens-demo/qa", json={
+            "question": "这篇文章的核心内容是什么？", "lang": "zh", "settings": {"api_key": "sk-test"},
+        }).json()
+        assert res2["answer"] and len(res2["evidence"]) >= 1
+        assert len(calls) == 2
