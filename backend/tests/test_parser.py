@@ -1371,4 +1371,4 @@ def test_cross_lingual_qa_intent_fallback_and_query_expansion(tmp_path, monkeypa
             "question": "这篇文章的核心内容是什么？", "lang": "zh", "settings": {"api_key": "sk-test"},
         }).json()
         assert res2["answer"] and len(res2["evidence"]) >= 1
-        assert len(calls) == 2
+        assert len(calls) == 1
